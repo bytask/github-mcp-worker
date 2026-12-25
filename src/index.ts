@@ -10,17 +10,17 @@
  *   - Stateless (no Mcp-Session-Id; each POST is an independent JSON-RPC call; no SSE)
  *   - Authentication is Cloudflare Access only. Access handles OAuth; the Worker verifies the Access JWT (aud / iss / signature). The Worker never sends WWW-Authenticate itself
  *   - Until GITHUB_TOKEN is set, only gh_status is exposed (unconfigured mode)
- *   - One endpoint per GitHub account (/mcp = default, /<account>/mcp = accounts listed in ACCOUNTS; one connector per account)
+ *   - Several GitHub accounts: /mcp switches between them per call, /<account>/mcp is pinned to one (src/accounts.ts)
  */
 import { verifyAccessJwt } from "./access.ts";
-import { type Env as BaseEnv, createClient } from "./github.ts";
+import { ACCOUNTS_TOOL, type Account, type Env, accountSecretName, describeAccounts, listAccounts, pickAccount, resolveAccount, withAccountArg } from "./accounts.ts";
+import { createClient } from "./github.ts";
 import { TOOLS, callTool } from "./tools.ts";
 
-/** ACCOUNTS: extra GitHub accounts served at /<key>/mcp (a JSON object var; a JSON string is accepted too) */
-export type Env = BaseEnv & { ACCOUNTS?: Record<string, { default_owner?: string }> | string };
+export type { Env };
 
 const SERVER_NAME = "github-mcp";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const DEFAULT_PROTOCOL = "2025-06-18";
 const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 
@@ -34,44 +34,18 @@ function rpcError(id: JsonRpcId | undefined, code: number, message: string, data
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data !== undefined ? { data } : {}) } };
 }
 
-/**
- * Serves several GitHub accounts from one Worker, one MCP endpoint (= one connector) per account:
- *   /mcp            → the default account (GITHUB_TOKEN, DEFAULT_OWNER)
- *   /<account>/mcp  → an account listed in ACCOUNTS; its token is the secret GITHUB_TOKEN_<ACCOUNT>
- * An account never borrows another account's token: without its secret it runs unconfigured (gh_status only).
- */
-const ACCOUNT_KEY = /^[a-z0-9][a-z0-9-]{0,30}$/;
-
-export function accountSecretName(account: string): string {
-  return `GITHUB_TOKEN_${account.toUpperCase().replace(/-/g, "_")}`;
+function toolText(text: string, isError = false) {
+  return { content: [{ type: "text" as const, text }], isError };
 }
 
-/** Returns the env to serve this path with (token and default owner swapped for the account's), or null if the path is not an MCP endpoint */
-export function resolveAccount(pathname: string, env: Env): { account: string | null; env: Env } | null {
-  const path = pathname.replace(/\/$/, "");
-  if (path === "/mcp") return { account: null, env };
-  const m = path.match(/^\/([^/]+)\/mcp$/);
-  if (!m || !ACCOUNT_KEY.test(m[1])) return null;
-  let accounts: Record<string, { default_owner?: string }> = {};
-  try {
-    accounts = (typeof env.ACCOUNTS === "string" ? JSON.parse(env.ACCOUNTS) : env.ACCOUNTS) ?? {};
-  } catch {
-    return null;
-  }
-  if (!Object.hasOwn(accounts, m[1])) return null;
-  const token = (env as unknown as Record<string, unknown>)[accountSecretName(m[1])];
-  return {
-    account: m[1],
-    env: { ...env, GITHUB_TOKEN: typeof token === "string" && token ? token : undefined, DEFAULT_OWNER: accounts[m[1]]?.default_owner ?? "" },
-  };
-}
-
-function instructions(env: Env, account: string | null): string {
+function instructions(env: Env, account: string | null, accounts: Account[]): string {
   const owner = env.DEFAULT_OWNER ? `Default owner is '${env.DEFAULT_OWNER}' (omit owner, or pass repo as 'owner/name').` : "";
   return [
     account
       ? `GitHub as MCP tools (gh_*) for the GitHub account '${account}', backed by that account's personal access token (other accounts have their own connector).`
-      : "GitHub as MCP tools (gh_*), backed by a single personal access token.",
+      : accounts.length > 1
+        ? `GitHub as MCP tools (gh_*) for ${accounts.length} GitHub accounts: ${accounts.map((a) => `'${a.key}'${a.owners.length ? ` (owners: ${a.owners.join(", ")})` : ""}`).join(", ")}. Each call picks the account from the repository owner and falls back to '${accounts[0].key}'; pass account to choose it yourself. When there is no owner to go by (gh_graphql, gh_notifications_list, gh_repos_list, gh_repo_create), pass account.`
+        : "GitHub as MCP tools (gh_*), backed by a single personal access token.",
     owner,
     "Start with gh_repo_get / gh_tree / gh_file_get to read code, gh_issues_list / gh_prs_list for tracking, gh_checks / gh_actions_run_logs_failed for CI.",
     "Writes: gh_file_put (1 file), gh_push_files (many files, one commit), gh_issue_create/update, gh_pr_create/merge/review.",
@@ -85,7 +59,9 @@ async function handleRpc(req: JsonRpcReq, env: Env, account: string | null): Pro
   const { id, method, params } = req;
   if (!method || req.jsonrpc !== "2.0") return rpcError(id, -32600, "Invalid Request");
   if (method.startsWith("notifications/")) return undefined; // no response for notifications
-  const configured = Boolean(env.GITHUB_TOKEN);
+  const accounts = account ? [] : listAccounts(env); // empty on an endpoint pinned to one account
+  const multi = accounts.length > 1;
+  const configured = multi ? accounts.some((a) => a.env.GITHUB_TOKEN) : Boolean(env.GITHUB_TOKEN);
   switch (method) {
     case "initialize": {
       const requested = (params as { protocolVersion?: string } | undefined)?.protocolVersion;
@@ -94,22 +70,33 @@ async function handleRpc(req: JsonRpcReq, env: Env, account: string | null): Pro
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: `${SERVER_NAME}${account ? ` (${account})` : ""}${configured ? "" : " (unconfigured)"}`, version: SERVER_VERSION },
         instructions: configured
-          ? instructions(env, account)
+          ? instructions(env, account, accounts)
           : `github-mcp: ${account ? accountSecretName(account) : "GITHUB_TOKEN"} is not configured yet, so only gh_status is available.${account ? ` Set it with: npx wrangler secret put ${accountSecretName(account)}` : " Call it for setup steps."}`,
       });
     }
     case "ping":
       return rpcResult(id, {});
     case "tools/list": {
-      const tools = (configured ? TOOLS : TOOLS.filter((t) => t.name === "gh_status")).map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-      return rpcResult(id, { tools });
+      const tools = (configured ? TOOLS : TOOLS.filter((t) => t.name === "gh_status")).map(({ name, description, inputSchema }) => ({ name, description, inputSchema: multi ? withAccountArg(inputSchema, accounts) : inputSchema }));
+      return rpcResult(id, { tools: multi ? [ACCOUNTS_TOOL, ...tools] : tools });
     }
     case "tools/call": {
       const p = (params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
       if (!p.name) return rpcError(id, -32602, "tools/call requires params.name");
+      if (multi && p.name === ACCOUNTS_TOOL.name) return rpcResult(id, toolText(JSON.stringify({ accounts: describeAccounts(accounts) }, null, 1)));
       if (!configured && p.name !== "gh_status") return rpcError(id, -32602, `Unknown tool: ${p.name} (GITHUB_TOKEN not configured)`);
-      const result = await callTool(p.name, p.arguments ?? {}, { gh: createClient(env), env });
-      return rpcResult(id, result);
+      if (!multi) return rpcResult(id, await callTool(p.name, p.arguments ?? {}, { gh: createClient(env), env }));
+      const { account: _asked, ...args } = p.arguments ?? {};
+      const picked = pickAccount(accounts, p.name, p.arguments ?? {});
+      if ("error" in picked) return rpcResult(id, toolText(`Invalid arguments: ${picked.error}`, true));
+      // gh_status explains how to set GITHUB_TOKEN, which is only right for the default account
+      if (!picked.env.GITHUB_TOKEN && !(picked.isDefault && p.name === "gh_status")) {
+        return rpcResult(id, toolText(`Account '${picked.key}' has no token yet. Set it with: npx wrangler secret put ${picked.secret}`, true));
+      }
+      const result = await callTool(p.name, args, { gh: createClient(picked.env), env: picked.env });
+      // Say which account was used. Errors also carry it in the text: a 404 can simply mean the chosen account cannot see the repository
+      if (result.isError) result.content[0].text += ` [account: ${picked.key}; available: ${accounts.map((a) => a.key).join(", ")}]`;
+      return rpcResult(id, { ...result, _meta: { "github-mcp/account": picked.key } });
     }
     case "resources/list":
       return rpcResult(id, { resources: [] });

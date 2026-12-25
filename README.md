@@ -16,7 +16,8 @@ Why this instead of a hosted GitHub connector:
 - **Output is trimmed** to what a model needs; large bodies are cut at `max_chars` (default 60,000) with `truncated: true`.
 - **Writes are first-class**: multi-file commits in one call (`gh_push_files`), PR create / review / merge, Actions rerun / dispatch.
 - **Escape hatches**: `gh_api` (any REST path) and `gh_graphql` for anything not covered.
-- **You own it**: one Worker, one PAT, access decided by your own Access policy.
+- **Several GitHub accounts, one connector**: each call uses the token of the account that owns the repository, or the one you name.
+- **You own it**: one Worker, your own tokens, access decided by your own Access policy.
 
 ## Tools
 
@@ -29,6 +30,8 @@ Why this instead of a hosted GitHub connector:
 | Pull requests | `gh_prs_list` `gh_pr_get` `gh_pr_create` `gh_pr_update` `gh_pr_files` `gh_pr_diff` `gh_pr_merge` `gh_pr_review` `gh_pr_reviews_list` `gh_pr_review_comment_reply` `gh_pr_request_reviewers` `gh_pr_update_branch` |
 | CI / Actions | `gh_checks` `gh_workflows_list` `gh_actions_runs_list` `gh_actions_run_get` `gh_actions_job_logs` `gh_actions_run_logs_failed` `gh_workflow_dispatch` `gh_actions_run_rerun` `gh_actions_run_cancel` |
 | Releases / misc | `gh_releases_list` `gh_release_create` `gh_tags_list` `gh_notifications_list` |
+
+With more than one account configured (step 5), `gh_accounts` is added and every tool takes an `account` argument.
 
 Until `GITHUB_TOKEN` is set, only `gh_status` is listed and it returns setup steps.
 
@@ -137,13 +140,13 @@ Then run `/mcp` in Claude Code and authenticate.
 
 ### 5. More GitHub accounts (optional)
 
-A connector is tied to one GitHub identity. To use a second account (for example a work account next to your personal one), serve it from the same Worker and Access application at its own path and add one more connector:
+One connector can act as several GitHub accounts, for example a work account next to your personal one:
 
 1. Create a token for that account (step 1). A fine-grained token covers one resource owner; to reach both the account's own repos and an organization's repos with one token, use a classic token (scopes `repo`, `workflow`, `read:org`).
-2. Add the account to `ACCOUNTS` in `wrangler.jsonc`. The key becomes the path (`/<key>/mcp`; lowercase letters, digits and `-`):
+2. Add the account to `ACCOUNTS` in `wrangler.jsonc`. The key is the account's name (lowercase letters, digits and `-`), `default_owner` is used when a call omits the owner, and `owners` lists the other repository owners this account should handle:
 
    ```jsonc
-   "ACCOUNTS": { "work": { "default_owner": "octo-org" } }
+   "ACCOUNTS": { "work": { "default_owner": "octo-org", "owners": ["octo-labs"] } }
    ```
 
 3. Store its token as `GITHUB_TOKEN_<KEY>` (uppercase, `-` → `_`) and deploy:
@@ -153,9 +156,19 @@ A connector is tied to one GitHub identity. To use a second account (for example
    npm run deploy
    ```
 
-4. Add a connector with the URL `https://github-mcp.example.com/work/mcp`.
+4. Reconnect the connector so that the client reloads the tool list.
 
-Paths not listed in `ACCOUNTS` return 404. An account never falls back to `GITHUB_TOKEN`: until its secret is set, its endpoint runs unconfigured (only `gh_status`). Every endpoint is behind the same Access policy, so anyone allowed in can use every account; use a separate hostname and Access application if that is not what you want.
+Each call then picks its account in this order:
+
+1. the `account` argument (an unknown name is an error)
+2. the account whose `default_owner` / `owners` match the target: the repository owner, the owner in a `gh_api` path, or `repo:` / `org:` / `user:` in a `gh_search` query
+3. the default account, which uses `GITHUB_TOKEN`. It is named after `DEFAULT_OWNER`; set `DEFAULT_ACCOUNT` to call it something else
+
+`gh_accounts` lists the accounts and the owners they handle. Nothing is remembered between calls, so parallel conversations cannot switch each other's account. Pass `account` to tools that have no owner to go by (`gh_graphql`, `gh_notifications_list`, `gh_repos_list`, `gh_repo_create`).
+
+An account never falls back to another account's token: until its secret is set, calls for it return an error naming the missing secret. Every account is behind the same Access policy, so anyone allowed in can use all of them; use a separate hostname and Access application if that is not what you want.
+
+To pin a connector to a single account, use `https://github-mcp.example.com/<key>/mcp` (e.g. `/work/mcp`). Paths not listed in `ACCOUNTS` return 404.
 
 ## How it works
 
@@ -170,7 +183,7 @@ Paths not listed in `ACCOUNTS` return 404. An account never falls back to `GITHU
 |---|---|
 | Logs | `npm run tail` |
 | Rotate the GitHub token | `npx wrangler secret put GITHUB_TOKEN` (or `GITHUB_TOKEN_<KEY>` for an extra account). A revoked or expired token shows up as 401 in `gh_status` |
-| Allow more people | Add them to the Access policy. They all act as the token's owner on GitHub |
+| Allow more people | Add them to the Access policy. They all act as the tokens' owners on GitHub |
 | Disconnect all clients | Access application → Revoke existing tokens; clients reconnect with Connect |
 | Recreated the Access app | The AUD changes; update `ACCESS_AUD` and redeploy |
 | Smoke test | `MCP_URL=https://<host>/mcp npm test` checks the 401; add `MCP_TOKEN=<Access OAuth access token>` and `GITHUB_MCP_SMOKE_REPO=owner/repo` to exercise the tools |
@@ -179,7 +192,7 @@ Costs: the Worker fits the Workers free plan for personal use, Access is within 
 
 ## Limitations
 
-- One GitHub identity per endpoint: every allowed user acts through that endpoint's token. Extra accounts get their own endpoint (step 5), but the identity is chosen by the connector, not by the signed-in user. For per-user GitHub identities you would need a GitHub App or GitHub OAuth instead.
+- The GitHub identity is chosen per call from the tokens you configured, not from the signed-in user: everyone your Access policy allows acts through the same tokens. For per-user GitHub identities you would need a GitHub App or GitHub OAuth instead.
 - `gh_checks` cannot show check-run details with a fine-grained token (see step 1).
 
 ## License

@@ -1,6 +1,6 @@
 /**
  * GitHub API client (REST + GraphQL): a thin wrapper around fetch to api.github.com.
- * - Authenticates with the Worker Secret GITHUB_TOKEN (one PAT, single user)
+ * - Authenticates with the Worker Secret GITHUB_TOKEN (one PAT per client; accounts.ts swaps it when there are several accounts)
  * - redirect is manual, so redirects (e.g. to log blob storage) are followed without the Authorization header
  */
 
